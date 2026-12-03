@@ -964,22 +964,36 @@
     </div>
   </div>
 
-  <!-- Staff Modal -->
+  <!-- Staff Modal (with Password Lock) -->
   <div class="modal-backdrop" id="staffModal">
     <div class="modal">
       <div class="modal-head">
-        <span>新增／管理人員名單</span>
+        <span id="staffModalTitle">🔒 人員管理驗證</span>
         <button class="btn btn-sm" id="closeStaffModal">關閉</button>
       </div>
       <div class="modal-body">
-        <form id="addStaffForm" style="display:flex; gap:8px;">
-          <input type="text" id="newStaffInput" class="input" placeholder="輸入新人員姓名（例如：小美、阿宏）" required />
-          <button type="submit" class="btn btn-primary">新增人員</button>
-        </form>
-        <div style="font-size:12px; color:var(--text-muted);">
-          新增後會自動同步至全店手機與平板；點擊姓名可立即切換值班人員。
+        <div id="staffLockView">
+          <p style="margin:0 0 10px; font-size:13px; color:var(--text-muted);">
+            請輸入管理密碼以新增或管理人員名單：
+          </p>
+          <form id="staffPinForm" style="display:flex; gap:8px;">
+            <input type="password" inputmode="numeric" id="staffPinInput" class="input" placeholder="請輸入管理密碼" autocomplete="off" required />
+            <button type="submit" class="btn btn-primary">解鎖</button>
+          </form>
+          <div id="staffPinError" style="margin-top:8px; font-size:12px; color:var(--danger); display:none;">
+            密碼錯誤，請重新輸入。
+          </div>
         </div>
-        <div id="staffModalList" class="staff-list"></div>
+        <div id="staffManageView" class="hidden">
+          <form id="addStaffForm" style="display:flex; gap:8px;">
+            <input type="text" id="newStaffInput" class="input" placeholder="輸入新人員姓名（例如：小美、阿宏）" required />
+            <button type="submit" class="btn btn-primary">新增人員</button>
+          </form>
+          <div style="font-size:12px; color:var(--text-muted); margin-top:10px;">
+            新增後會自動同步至全店手機與平板；點擊「選擇」可立即切換值班人員。
+          </div>
+          <div id="staffModalList" class="staff-list" style="margin-top:10px;"></div>
+        </div>
       </div>
     </div>
   </div>
@@ -1639,18 +1653,40 @@
       saveState(false);
     });
 
-    // 新增／管理人員視窗
-    document.getElementById("openStaffModalBtn").addEventListener("click", () => {
-      renderStaffModalList();
+    // 新增／管理人員視窗（密碼鎖：9003）
+    const STAFF_ADMIN_PIN = "9003";
+    function openStaffModalLocked() {
+      document.getElementById("staffModalTitle").textContent = "🔒 人員管理驗證";
+      document.getElementById("staffLockView").classList.remove("hidden");
+      document.getElementById("staffManageView").classList.add("hidden");
+      document.getElementById("staffPinInput").value = "";
+      document.getElementById("staffPinError").style.display = "none";
       document.getElementById("staffModal").classList.add("open");
-      setTimeout(() => document.getElementById("newStaffInput").focus(), 50);
-    });
+      setTimeout(() => document.getElementById("staffPinInput").focus(), 50);
+    }
+    document.getElementById("openStaffModalBtn").addEventListener("click", openStaffModalLocked);
     document.getElementById("closeStaffModal").addEventListener("click", () => {
       document.getElementById("staffModal").classList.remove("open");
     });
     document.getElementById("staffModal").addEventListener("click", e => {
       if (e.target.id === "staffModal") {
         document.getElementById("staffModal").classList.remove("open");
+      }
+    });
+    document.getElementById("staffPinForm").addEventListener("submit", e => {
+      e.preventDefault();
+      const pinInput = document.getElementById("staffPinInput");
+      if (pinInput.value.trim() === STAFF_ADMIN_PIN) {
+        document.getElementById("staffModalTitle").textContent = "新增／管理人員名單";
+        document.getElementById("staffLockView").classList.add("hidden");
+        document.getElementById("staffManageView").classList.remove("hidden");
+        document.getElementById("staffPinError").style.display = "none";
+        renderStaffModalList();
+        setTimeout(() => document.getElementById("newStaffInput").focus(), 50);
+      } else {
+        document.getElementById("staffPinError").style.display = "block";
+        pinInput.value = "";
+        pinInput.focus();
       }
     });
     document.getElementById("addStaffForm").addEventListener("submit", e => {
