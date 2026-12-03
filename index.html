@@ -1164,6 +1164,7 @@
         delete state.records[dateStr][itemId];
       }
 
+      dirtyMonths.add(dateStr.slice(0, 7));
       saveState();
       render();
     }
@@ -1506,6 +1507,7 @@
 
     // ==================== Google Apps Script 雲端同步 ====================
     let syncTimer = null;
+    const dirtyMonths = new Set();
     let syncState = "local"; // local | online | syncing | error
 
     function updateSyncBadge() {
@@ -1546,9 +1548,10 @@
         const res = await fetch(state.gasUrl, {
           method: "POST",
           headers: { "Content-Type": "text/plain;charset=utf-8" },
-          body: JSON.stringify({ action: "save", items: state.items, records: state.records })
+          body: JSON.stringify({ action: "save", items: state.items, records: state.records, dirtyMonths: dirtyMonths.size ? Array.from(dirtyMonths) : [activeDate.slice(0, 7)] })
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        dirtyMonths.clear();
         syncState = "online";
         updateSyncBadge();
         if (showMessage) showToast("已上傳同步至 Google Sheets");
@@ -1729,6 +1732,7 @@
       const existing = state.records[date][itemId] || { done: false, staff: "", time: "" };
       state.records[date][itemId] = { ...existing, note };
       if (!state.records[date][itemId].done && !note) delete state.records[date][itemId];
+      dirtyMonths.add(date.slice(0, 7));
       saveState();
       document.getElementById("noteModal").classList.remove("open");
       render();
