@@ -906,7 +906,22 @@
 
     <!-- ==================== VIEW 3: 項目管理 ==================== -->
     <section id="view-manage" class="hidden">
-      <div class="card" style="padding:16px;">
+      <div class="card" id="manageLockCard" style="padding:28px 20px; max-width:440px; margin:24px auto; text-align:center;">
+        <div style="font-size:28px; margin-bottom:6px;">🔒</div>
+        <h2 style="margin:0 0 6px; font-size:17px;">項目管理驗證</h2>
+        <p style="margin:0 0 16px; font-size:13px; color:var(--text-muted);">
+          請輸入管理密碼以新增、修改或刪除清潔項目
+        </p>
+        <form id="managePinForm" style="display:flex; gap:8px;">
+          <input type="password" inputmode="numeric" id="managePinInput" class="input" placeholder="請輸入管理密碼" autocomplete="off" required />
+          <button type="submit" class="btn btn-primary">解鎖</button>
+        </form>
+        <div id="managePinError" style="margin-top:10px; font-size:12px; color:var(--danger); display:none;">
+          密碼錯誤，請重新輸入。
+        </div>
+      </div>
+
+      <div class="card hidden" id="manageContentCard" style="padding:16px;">
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
           <div>
             <h2 style="margin:0; font-size:16px;">清潔項目設定</h2>
@@ -915,6 +930,7 @@
             </p>
           </div>
           <div style="display:flex; gap:8px;">
+            <button class="btn btn-sm" id="lockManageBtn">🔒 重新上鎖</button>
             <button class="btn btn-soft btn-sm" id="resetDefaultItemsBtn">恢復預設 15 項</button>
           </div>
         </div>
@@ -1618,15 +1634,54 @@
     }
 
     // ==================== 事件綁定 ====================
+    let manageUnlocked = false;
+    function syncManageLockUi() {
+      document.getElementById("manageLockCard").classList.toggle("hidden", manageUnlocked);
+      document.getElementById("manageContentCard").classList.toggle("hidden", !manageUnlocked);
+    }
+
     document.querySelectorAll(".nav-tab").forEach(btn => {
       btn.addEventListener("click", () => {
-        currentView = btn.dataset.view;
+        const nextView = btn.dataset.view;
+        if (nextView !== "manage") manageUnlocked = false;
+        currentView = nextView;
         document.querySelectorAll(".nav-tab").forEach(b => b.classList.toggle("active", b === btn));
         document.getElementById("view-today").classList.toggle("hidden", currentView !== "today");
         document.getElementById("view-matrix").classList.toggle("hidden", currentView !== "matrix");
         document.getElementById("view-manage").classList.toggle("hidden", currentView !== "manage");
+        if (currentView === "manage") {
+          syncManageLockUi();
+          if (!manageUnlocked) {
+            document.getElementById("managePinInput").value = "";
+            document.getElementById("managePinError").style.display = "none";
+            setTimeout(() => document.getElementById("managePinInput").focus(), 50);
+          }
+        }
         render();
       });
+    });
+
+    document.getElementById("managePinForm").addEventListener("submit", e => {
+      e.preventDefault();
+      const input = document.getElementById("managePinInput");
+      if (input.value.trim() === STAFF_ADMIN_PIN) {
+        manageUnlocked = true;
+        document.getElementById("managePinError").style.display = "none";
+        syncManageLockUi();
+        renderManageView();
+      } else {
+        document.getElementById("managePinError").style.display = "block";
+        input.value = "";
+        input.focus();
+      }
+    });
+
+    document.getElementById("lockManageBtn").addEventListener("click", () => {
+      manageUnlocked = false;
+      document.getElementById("managePinInput").value = "";
+      document.getElementById("managePinError").style.display = "none";
+      syncManageLockUi();
+      showToast("已重新上鎖");
     });
 
     document.getElementById("activeDate").addEventListener("change", e => {
