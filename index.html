@@ -929,7 +929,8 @@
               可直接新增、修改名稱或調整清潔頻率（日／周／月），不影響過去已存的勾選紀錄。
             </p>
           </div>
-          <div style="display:flex; gap:8px;">
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button class="btn btn-primary btn-sm" id="saveManageBtn">💾 儲存並同步試算表</button>
             <button class="btn btn-sm" id="lockManageBtn">🔒 重新上鎖</button>
             <button class="btn btn-soft btn-sm" id="resetDefaultItemsBtn">恢復預設 15 項</button>
           </div>
@@ -955,6 +956,7 @@
     <div class="bottom-inner">
       <div style="font-size:13px; color:var(--text-muted);" id="bottomSummaryText"></div>
       <div class="bottom-actions">
+        <button class="btn btn-soft btn-sm" id="syncNowBtn">💾 儲存並同步</button>
         <button class="btn btn-primary btn-sm" id="copyLineReportBtn">複製 LINE 交班回報</button>
       </div>
     </div>
@@ -1538,11 +1540,37 @@
     // ==================== Google Apps Script 雲端同步 ====================
     let syncTimer = null;
     const dirtyMonths = new Set();
+    let hasUnsavedChanges = false;
+    let lastSyncTime = "";
     let syncState = "local"; // local | online | syncing | error
+
+    function getCurrentAndNextMonths() {
+      const now = new Date();
+      const curYm = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+      const next = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+      const nextYm = `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, "0")}`;
+      return [curYm, nextYm];
+    }
+
+    function markItemMonthsDirty() {
+      dirtyMonths.add(activeDate.slice(0, 7));
+      getCurrentAndNextMonths().forEach(m => dirtyMonths.add(m));
+    }
+
+    function buildSyncPayload() {
+      const months = dirtyMonths.size ? Array.from(dirtyMonths) : [activeDate.slice(0, 7)];
+      return JSON.stringify({
+        action: "save",
+        items: state.items,
+        records: state.records,
+        dirtyMonths: months
+      });
+    }
 
     function updateSyncBadge() {
       const dot = document.getElementById("syncDot");
       const text = document.getElementById("syncStatusText");
+      const syncBtn = document.getElementById("syncNowBtn");
       dot.className = "sync-dot";
       if (!state.gasUrl) {
         text.textContent = "本機模式（自動存檔）";
@@ -1550,46 +1578,59 @@
       }
       if (syncState === "syncing") {
         dot.classList.add("syncing");
-        text.textContent = "雲端同步中...";
+        text.textContent = "試算表同步中...";
+        if (syncBtn) syncBtn.textContent = "⏳ 同步中...";
       } else if (syncState === "error") {
         dot.classList.add("error");
-        text.textContent = "雲端連線異常（已存於本機）";
+        text.textContent = "同步異常（請按「儲存並同步」重試）";
+        if (syncBtn) syncBtn.textContent = "⚠️ 重新同步";
       } else {
         dot.classList.add("online");
-        text.textContent = "已連線 Google Sheets 雲端同步";
+        text.textContent = lastSyncTime ? `已連動試算表（${lastSyncTime}）` : "已連線試算表（自動同步）";
+        if (syncBtn) syncBtn.textContent = hasUnsavedChanges ? "💾 儲存並同步（未存）" : "💾 儲存並同步";
       }
     }
 
     function pushToCloudDebounced() {
+      hasUnsavedChanges = true;
       clearTimeout(syncTimer);
       syncState = "syncing";
       updateSyncBadge();
       syncTimer = setTimeout(() => {
         syncTimer = null;
         pushToCloud(false);
-      }, 800);
+      }, 500);
     }
 
     async function pushToCloud(showMessage = true) {
-      if (!state.gasUrl) return;
+      if (!state.gasUrl) return false;
+      clearTimeout(syncTimer);
+      syncTimer = null;
       syncState = "syncing";
       updateSyncBadge();
       try {
         const res = await fetch(state.gasUrl, {
           method: "POST",
           headers: { "Content-Type": "text/plain;charset=utf-8" },
-          body: JSON.stringify({ action: "save", items: state.items, records: state.records, dirtyMonths: dirtyMonths.size ? Array.from(dirtyMonths) : [activeDate.slice(0, 7)] })
+          body: buildSyncPayload()
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json().catch(() => ({ ok: true }));
+        if (data && data.ok === false) throw new Error("Apps Script returned ok=false");
         dirtyMonths.clear();
+        hasUnsavedChanges = false;
+        const now = new Date();
+        lastSyncTime = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}:${String(now.getSeconds()).padStart(2, "0")}`;
         syncState = "online";
         updateSyncBadge();
-        if (showMessage) showToast("已上傳同步至 Google Sheets");
+        if (showMessage) showToast(`✅ 已儲存並同步至試算表（${lastSyncTime}）`);
+        return true;
       } catch (e) {
         console.error(e);
         syncState = "error";
         updateSyncBadge();
-        if (showMessage) showToast("雲端上傳失敗，請確認 Apps Script 權限設定");
+        if (showMessage) showToast("⚠️ 試算表同步失敗，請檢查網路後重試");
+        return false;
       }
     }
 
@@ -1838,65 +1879,111 @@
     document.getElementById("matrixMonth").addEventListener("change", renderMatrixView);
     document.getElementById("exportCsvBtn").addEventListener("click", exportMonthlyCsv);
 
-    // 項目管理事件
-    document.getElementById("addItemForm").addEventListener("submit", e => {
+    // 收集「項目管理」畫面上的所有編輯內容
+    function collectManageEdits() {
+      document.querySelectorAll("#manageList .manage-row").forEach(row => {
+        const item = state.items.find(i => i.id === row.dataset.manageId);
+        if (!item) return;
+        const nameEl = row.querySelector(".manage-name");
+        const freqEl = row.querySelector(".manage-freq");
+        if (nameEl && nameEl.value.trim()) item.name = nameEl.value.trim();
+        if (freqEl && freqEl.value) item.freq = freqEl.value;
+      });
+    }
+
+    // 項目管理事件（編輯即存本機並支援一鍵立即同步試算表）
+    document.getElementById("saveManageBtn").addEventListener("click", async () => {
+      collectManageEdits();
+      markItemMonthsDirty();
+      saveState(false);
+      await pushToCloud(true);
+      render();
+    });
+
+    document.getElementById("addItemForm").addEventListener("submit", async e => {
       e.preventDefault();
+      collectManageEdits();
       const nameInput = document.getElementById("newItemName");
       const freqInput = document.getElementById("newItemFreq");
       const name = nameInput.value.trim();
       if (!name) return;
       state.items.push({ id: `item_${Date.now()}`, name, freq: freqInput.value });
       nameInput.value = "";
-      saveState();
+      markItemMonthsDirty();
+      saveState(false);
       renderManageView();
-      showToast(`已新增「${name}」`);
+      await pushToCloud(true);
     });
 
-    document.getElementById("manageList").addEventListener("change", e => {
-      const row = e.target.closest(".manage-row");
-      if (!row) return;
-      const item = state.items.find(i => i.id === row.dataset.manageId);
-      if (!item) return;
-      if (e.target.classList.contains("manage-name")) {
-        const val = e.target.value.trim();
-        if (val) item.name = val;
-      } else if (e.target.classList.contains("manage-freq")) {
-        item.freq = e.target.value;
-      }
+    document.getElementById("manageList").addEventListener("input", () => {
+      hasUnsavedChanges = true;
+      updateSyncBadge();
+    });
+
+    document.getElementById("manageList").addEventListener("change", () => {
+      collectManageEdits();
+      markItemMonthsDirty();
       saveState();
-      showToast("已更新項目");
+      showToast("已暫存變更，正在同步試算表...");
     });
 
     document.getElementById("manageList").addEventListener("click", e => {
       const row = e.target.closest(".manage-row");
       if (!row) return;
+      collectManageEdits();
       const idx = state.items.findIndex(i => i.id === row.dataset.manageId);
       if (idx === -1) return;
       if (e.target.classList.contains("manage-up") && idx > 0) {
         [state.items[idx - 1], state.items[idx]] = [state.items[idx], state.items[idx - 1]];
+        markItemMonthsDirty();
         saveState();
         renderManageView();
       } else if (e.target.classList.contains("manage-down") && idx < state.items.length - 1) {
         [state.items[idx + 1], state.items[idx]] = [state.items[idx], state.items[idx + 1]];
+        markItemMonthsDirty();
         saveState();
         renderManageView();
       } else if (e.target.classList.contains("manage-del")) {
         const name = state.items[idx].name;
         if (confirm(`確定要刪除「${name}」嗎？`)) {
           state.items.splice(idx, 1);
+          markItemMonthsDirty();
           saveState();
           renderManageView();
-          showToast(`已刪除「${name}」`);
+          showToast(`已刪除「${name}」，正在同步試算表...`);
         }
       }
     });
 
-    document.getElementById("resetDefaultItemsBtn").addEventListener("click", () => {
+    document.getElementById("resetDefaultItemsBtn").addEventListener("click", async () => {
       if (confirm("確定恢復為預設的 15 項內場清潔項目嗎？（過去日期紀錄仍會保留）")) {
         state.items = structuredClone(DEFAULT_ITEMS);
-        saveState();
+        markItemMonthsDirty();
+        saveState(false);
         renderManageView();
-        showToast("已恢復預設 15 項");
+        await pushToCloud(true);
+      }
+    });
+
+    // 底部「儲存並同步」按鈕
+    document.getElementById("syncNowBtn").addEventListener("click", async () => {
+      if (currentView === "manage" && manageUnlocked) {
+        collectManageEdits();
+        markItemMonthsDirty();
+      } else {
+        dirtyMonths.add(activeDate.slice(0, 7));
+      }
+      saveState(false);
+      await pushToCloud(true);
+    });
+
+    // 關閉分頁前補送未同步變更（避免剛點完馬上關掉漏存）
+    window.addEventListener("pagehide", () => {
+      if ((hasUnsavedChanges || syncTimer) && state.gasUrl && navigator.sendBeacon) {
+        if (currentView === "manage" && manageUnlocked) collectManageEdits();
+        clearTimeout(syncTimer);
+        syncTimer = null;
+        navigator.sendBeacon(state.gasUrl, new Blob([buildSyncPayload()], { type: "text/plain;charset=utf-8" }));
       }
     });
 
