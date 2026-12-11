@@ -1200,6 +1200,7 @@
 
     function setStaffList(list) {
       const clean = [...new Set(list.map(s => String(s).trim()).filter(Boolean))];
+      localMutationVersion++;
       state.records._staffList = clean;
       state.staffHistory = clean;
       saveState(false);
@@ -1209,6 +1210,7 @@
     }
 
     function toggleItem(dateStr, itemId) {
+      localMutationVersion++;
       if (!state.records[dateStr]) state.records[dateStr] = {};
       const existing = state.records[dateStr][itemId] || {};
       const nextDone = !existing.done;
@@ -1233,13 +1235,7 @@
       dirtyMonths.add(dateStr.slice(0, 7));
       saveState(false);
       render();
-      enqueueCloudOp({
-        op: "toggle",
-        date: dateStr,
-        itemId: itemId,
-        rec: state.records[dateStr]?.[itemId] || null,
-        staffList: getStaffList()
-      }, false);
+      queueBatchToggle(dateStr, itemId, state.records[dateStr]?.[itemId] || null);
     }
 
     // ==================== 畫面渲染 ====================
@@ -1582,13 +1578,43 @@
 
     // ==================== Google Apps Script 雙向即時同步引擎 ====================
     let syncTimer = null;
+    let batchToggleTimer = null;
+    const pendingToggleMap = new Map(); // "date::itemId" -> { date, itemId, rec }
     const dirtyMonths = new Set();
     let hasUnsavedChanges = false;
     let lastSyncTime = "";
+    let lastLocalWriteAt = 0;
+    let localMutationVersion = 0;
     let syncState = "local"; // local | online | syncing | error
     let pendingCloudWrites = 0;
     let syncQueue = Promise.resolve();
     let matrixEditUnlocked = false;
+
+    function queueBatchToggle(dateStr, itemId, rec) {
+      pendingToggleMap.set(`${dateStr}::${itemId}`, { date: dateStr, itemId, rec });
+      hasUnsavedChanges = true;
+      lastLocalWriteAt = Date.now();
+      clearTimeout(batchToggleTimer);
+      syncState = "syncing";
+      updateSyncBadge();
+      batchToggleTimer = setTimeout(() => {
+        batchToggleTimer = null;
+        flushBatchToggles(false);
+      }, 350);
+    }
+
+    function flushBatchToggles(showMessage = false) {
+      clearTimeout(batchToggleTimer);
+      batchToggleTimer = null;
+      if (pendingToggleMap.size === 0) return Promise.resolve(true);
+      const patches = Array.from(pendingToggleMap.values());
+      pendingToggleMap.clear();
+      return enqueueCloudOp({
+        op: "batch_patch",
+        patches: patches,
+        staffList: getStaffList()
+      }, showMessage);
+    }
 
     function nowHms() {
       const now = new Date();
@@ -1645,10 +1671,12 @@
       }
     }
 
-    // 序列化單筆即時推送，確保快速連點不會互相覆蓋
+    // 序列化推送並以 localMutationVersion 防呆，絕不因舊回應覆蓋剛點擊的狀態
     function enqueueCloudOp(opObj, showMessage = false) {
       if (!state.gasUrl) return Promise.resolve(false);
       hasUnsavedChanges = true;
+      lastLocalWriteAt = Date.now();
+      const snapshotVersion = localMutationVersion;
       pendingCloudWrites++;
       syncState = "syncing";
       updateSyncBadge();
@@ -1665,14 +1693,15 @@
           const data = await res.json().catch(() => ({ ok: true }));
           if (data && data.ok === false) throw new Error(data.error || "Apps Script returned ok=false");
 
-          // 若目前佇列只剩本筆，直接以雲端最新合併結果刷新本機（實現多人即時交互）
-          if (pendingCloudWrites === 1) {
+          // 只有當期間沒有任何新的本機點擊操作，才採用雲端合併回應
+          if (pendingCloudWrites === 1 && pendingToggleMap.size === 0 && localMutationVersion === snapshotVersion) {
             if (Array.isArray(data.items) && data.items.length) state.items = data.items;
             if (data.records && typeof data.records === "object") state.records = data.records;
             dirtyMonths.clear();
             hasUnsavedChanges = false;
             saveState(false);
             lastSyncTime = nowHms();
+            lastLocalWriteAt = Date.now();
             syncState = "online";
             render();
           }
@@ -1711,10 +1740,11 @@
 
     async function pullFromCloud(showMessage = true) {
       if (!state.gasUrl) return;
-      // 有未送出編輯或正在寫入時跳過背景拉取，避免蓋掉正在打的字
-      if (!showMessage && (pendingCloudWrites > 0 || hasUnsavedChanges || syncTimer)) return;
+      // 有未送出編輯、剛操作完 5 秒內或正在寫入時跳過背景拉取，絕不覆蓋畫面
+      if (!showMessage && (pendingCloudWrites > 0 || pendingToggleMap.size > 0 || hasUnsavedChanges || syncTimer || batchToggleTimer || (Date.now() - lastLocalWriteAt < 5000))) return;
       if (!showMessage && currentView === "manage" && manageUnlocked) return;
 
+      const startVersion = localMutationVersion;
       syncState = "syncing";
       updateSyncBadge();
       try {
@@ -1725,6 +1755,14 @@
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         if (data && data.ok === false) throw new Error(data.error || "load failed");
+
+        // 關鍵防呆：若拉取期間使用者剛點擊了任何勾選或編輯，丟棄這包過期的拉取資料！
+        if (localMutationVersion !== startVersion || pendingCloudWrites > 0 || pendingToggleMap.size > 0) {
+          syncState = pendingCloudWrites > 0 ? "syncing" : "online";
+          updateSyncBadge();
+          return;
+        }
+
         if (Array.isArray(data.items) && data.items.length) state.items = data.items;
         if (data.records && typeof data.records === "object") state.records = data.records;
         saveState(false);
@@ -1968,6 +2006,7 @@
       const existing = state.records[date][itemId] || { done: false, staff: "", time: "" };
       state.records[date][itemId] = { ...existing, note };
       if (!state.records[date][itemId].done && !note) delete state.records[date][itemId];
+      localMutationVersion++;
       dirtyMonths.add(date.slice(0, 7));
       saveState(false);
       document.getElementById("noteModal").classList.remove("open");
@@ -2035,6 +2074,7 @@
 
     // 收集「項目管理」畫面上的所有編輯內容
     function collectManageEdits() {
+      localMutationVersion++;
       document.querySelectorAll("#manageList .manage-row").forEach(row => {
         const item = state.items.find(i => i.id === row.dataset.manageId);
         if (!item) return;
@@ -2128,6 +2168,8 @@
         markItemMonthsDirty();
         saveState(false);
         await pushToCloud(true, { op: "items" });
+      } else if (pendingToggleMap.size > 0) {
+        await flushBatchToggles(true);
       } else if (hasUnsavedChanges) {
         dirtyMonths.add(activeDate.slice(0, 7));
         saveState(false);
@@ -2139,7 +2181,9 @@
 
     // 關閉分頁前補送未同步變更（避免剛點完馬上關掉漏存）
     window.addEventListener("pagehide", () => {
-      if ((hasUnsavedChanges || syncTimer) && state.gasUrl && navigator.sendBeacon) {
+      if ((hasUnsavedChanges || syncTimer || batchToggleTimer || pendingToggleMap.size > 0) && state.gasUrl && navigator.sendBeacon) {
+        clearTimeout(batchToggleTimer);
+        batchToggleTimer = null;
         if (currentView === "manage" && manageUnlocked) collectManageEdits();
         clearTimeout(syncTimer);
         syncTimer = null;
@@ -2169,12 +2213,12 @@
         pullFromCloud(false);
       }
     });
-    // 每 15 秒自動背景雙向同步，讓多支手機與 Google 試算表保持即時一致
+    // 每 30 秒自動背景雙向同步（若剛有操作則自動暫停，避免覆蓋畫面）
     setInterval(() => {
-      if (document.visibilityState === "visible" && state.gasUrl && pendingCloudWrites === 0 && !hasUnsavedChanges && !syncTimer) {
+      if (document.visibilityState === "visible" && state.gasUrl && pendingCloudWrites === 0 && pendingToggleMap.size === 0 && !hasUnsavedChanges && !syncTimer && !batchToggleTimer) {
         pullFromCloud(false);
       }
-    }, 15000);
+    }, 30000);
   </script>
 </body>
 </html>
