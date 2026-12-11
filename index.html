@@ -622,6 +622,15 @@
       box-shadow: inset 0 -2px 0 #eab308;
     }
 
+    .cell-mark.editable {
+      cursor: pointer;
+    }
+
+    .cell-mark.editable:hover {
+      background: var(--primary-soft);
+      border-color: var(--primary);
+    }
+
     .staff-list {
       display: flex;
       flex-direction: column;
@@ -890,11 +899,12 @@
       <div class="card">
         <div class="matrix-toolbar">
           <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-            <strong style="font-size:15px;">月度清潔總表（唯讀）</strong>
+            <strong style="font-size:15px;" id="matrixTitleText">月度清潔總表（唯讀）</strong>
             <input type="month" id="matrixMonth" class="input" style="width:165px; height:36px;" />
             <span id="matrixSummaryBadge" class="badge badge-日"></span>
           </div>
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button class="btn btn-soft btn-sm" id="toggleMatrixEditBtn">🔓 編輯模式</button>
             <button class="btn btn-primary btn-sm" id="exportCsvBtn">匯出月報</button>
           </div>
         </div>
@@ -1011,6 +1021,28 @@
             新增後會自動同步至全店手機與平板；點擊「選擇」可立即切換值班人員。
           </div>
           <div id="staffModalList" class="staff-list" style="margin-top:10px;"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Matrix Edit PIN Modal -->
+  <div class="modal-backdrop" id="matrixPinModal">
+    <div class="modal">
+      <div class="modal-head">
+        <span>🔒 月總表編輯驗證</span>
+        <button class="btn btn-sm" id="closeMatrixPinModal">關閉</button>
+      </div>
+      <div class="modal-body">
+        <p style="margin:0 0 10px; font-size:13px; color:var(--text-muted);">
+          請輸入管理密碼以在月總表直接補勾或修改紀錄（修改後將即時連動 Google 試算表）：
+        </p>
+        <form id="matrixPinForm" style="display:flex; gap:8px;">
+          <input type="password" inputmode="numeric" id="matrixPinInput" class="input" placeholder="請輸入管理密碼" autocomplete="off" required />
+          <button type="submit" class="btn btn-primary">解鎖</button>
+        </form>
+        <div id="matrixPinError" style="margin-top:8px; font-size:12px; color:var(--danger); display:none;">
+          密碼錯誤，請重新輸入。
         </div>
       </div>
     </div>
@@ -1170,9 +1202,10 @@
       const clean = [...new Set(list.map(s => String(s).trim()).filter(Boolean))];
       state.records._staffList = clean;
       state.staffHistory = clean;
-      saveState();
+      saveState(false);
       renderStaffSelect();
       renderStaffModalList();
+      enqueueCloudOp({ op: "staff", staffList: clean }, false);
     }
 
     function toggleItem(dateStr, itemId) {
@@ -1184,21 +1217,29 @@
       const now = new Date();
       const timeStr = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
 
-      state.records[dateStr][itemId] = {
+      const nextRec = {
         ...existing,
         done: nextDone,
         staff: nextDone ? (staff || existing.staff || "") : existing.staff || "",
         time: nextDone ? timeStr : ""
       };
 
-      // 若無勾選且無備註，清理空物件
-      if (!state.records[dateStr][itemId].done && !state.records[dateStr][itemId].note) {
+      if (!nextRec.done && !nextRec.note) {
         delete state.records[dateStr][itemId];
+      } else {
+        state.records[dateStr][itemId] = nextRec;
       }
 
       dirtyMonths.add(dateStr.slice(0, 7));
-      saveState();
+      saveState(false);
       render();
+      enqueueCloudOp({
+        op: "toggle",
+        date: dateStr,
+        itemId: itemId,
+        rec: state.records[dateStr]?.[itemId] || null,
+        staffList: getStaffList()
+      }, false);
     }
 
     // ==================== 畫面渲染 ====================
@@ -1412,10 +1453,12 @@
             totalChecks++;
           }
           const tip = checked
-            ? `${d} 已完成${rec.staff ? "（" + rec.staff + "）" : ""}${rec.note ? "｜備註：" + rec.note : ""}`
-            : `${d} 未完成`;
+            ? `${d} 已完成${rec.staff ? "（" + rec.staff + "）" : ""}${rec.note ? "｜備註：" + rec.note : ""}${matrixEditUnlocked ? "（點擊可取消）" : ""}`
+            : (matrixEditUnlocked ? `${d} 點擊補勾完成` : `${d} 未完成`);
           cells += `<td>
-            <span class="cell-mark ${checked ? "checked" : ""} ${rec?.note ? "has-note" : ""}" title="${escapeHtml(tip)}">
+            <span class="cell-mark ${checked ? "checked" : ""} ${rec?.note ? "has-note" : ""} ${matrixEditUnlocked ? "editable" : ""}"
+              ${matrixEditUnlocked ? `data-matrix-date="${d}" data-matrix-item="${item.id}"` : ""}
+              title="${escapeHtml(tip)}">
               ${checked ? "✓" : ""}
             </span>
           </td>`;
@@ -1537,12 +1580,20 @@
       return s;
     }
 
-    // ==================== Google Apps Script 雲端同步 ====================
+    // ==================== Google Apps Script 雙向即時同步引擎 ====================
     let syncTimer = null;
     const dirtyMonths = new Set();
     let hasUnsavedChanges = false;
     let lastSyncTime = "";
     let syncState = "local"; // local | online | syncing | error
+    let pendingCloudWrites = 0;
+    let syncQueue = Promise.resolve();
+    let matrixEditUnlocked = false;
+
+    function nowHms() {
+      const now = new Date();
+      return `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}:${String(now.getSeconds()).padStart(2, "0")}`;
+    }
 
     function getCurrentAndNextMonths() {
       const now = new Date();
@@ -1554,13 +1605,16 @@
 
     function markItemMonthsDirty() {
       dirtyMonths.add(activeDate.slice(0, 7));
+      const mVal = document.getElementById("matrixMonth")?.value;
+      if (mVal) dirtyMonths.add(mVal);
       getCurrentAndNextMonths().forEach(m => dirtyMonths.add(m));
     }
 
-    function buildSyncPayload() {
-      const months = dirtyMonths.size ? Array.from(dirtyMonths) : [activeDate.slice(0, 7)];
+    function buildSyncPayload(extraOp = null) {
+      const months = dirtyMonths.size ? Array.from(dirtyMonths) : getCurrentAndNextMonths();
       return JSON.stringify({
         action: "save",
+        ...(extraOp || {}),
         items: state.items,
         records: state.records,
         dirtyMonths: months
@@ -1576,9 +1630,9 @@
         text.textContent = "本機模式（自動存檔）";
         return;
       }
-      if (syncState === "syncing") {
+      if (syncState === "syncing" || pendingCloudWrites > 0) {
         dot.classList.add("syncing");
-        text.textContent = "試算表同步中...";
+        text.textContent = "即時同步試算表中...";
         if (syncBtn) syncBtn.textContent = "⏳ 同步中...";
       } else if (syncState === "error") {
         dot.classList.add("error");
@@ -1586,9 +1640,56 @@
         if (syncBtn) syncBtn.textContent = "⚠️ 重新同步";
       } else {
         dot.classList.add("online");
-        text.textContent = lastSyncTime ? `已連動試算表（${lastSyncTime}）` : "已連線試算表（自動同步）";
-        if (syncBtn) syncBtn.textContent = hasUnsavedChanges ? "💾 儲存並同步（未存）" : "💾 儲存並同步";
+        text.textContent = lastSyncTime ? `已即時連動試算表（${lastSyncTime}）` : "已連線試算表（雙向即時同步）";
+        if (syncBtn) syncBtn.textContent = hasUnsavedChanges ? "💾 儲存並同步（未存）" : "↻ 立即同步";
       }
+    }
+
+    // 序列化單筆即時推送，確保快速連點不會互相覆蓋
+    function enqueueCloudOp(opObj, showMessage = false) {
+      if (!state.gasUrl) return Promise.resolve(false);
+      hasUnsavedChanges = true;
+      pendingCloudWrites++;
+      syncState = "syncing";
+      updateSyncBadge();
+
+      const payload = buildSyncPayload(opObj);
+      const task = syncQueue.then(async () => {
+        try {
+          const res = await fetch(state.gasUrl, {
+            method: "POST",
+            headers: { "Content-Type": "text/plain;charset=utf-8" },
+            body: payload
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json().catch(() => ({ ok: true }));
+          if (data && data.ok === false) throw new Error(data.error || "Apps Script returned ok=false");
+
+          // 若目前佇列只剩本筆，直接以雲端最新合併結果刷新本機（實現多人即時交互）
+          if (pendingCloudWrites === 1) {
+            if (Array.isArray(data.items) && data.items.length) state.items = data.items;
+            if (data.records && typeof data.records === "object") state.records = data.records;
+            dirtyMonths.clear();
+            hasUnsavedChanges = false;
+            saveState(false);
+            lastSyncTime = nowHms();
+            syncState = "online";
+            render();
+          }
+          if (showMessage) showToast(`✅ 已即時儲存並連動試算表（${nowHms()}）`);
+          return true;
+        } catch (e) {
+          console.error(e);
+          syncState = "error";
+          if (showMessage) showToast(`⚠️ 試算表同步失敗：${e.message || "請檢查網路"}`);
+          return false;
+        } finally {
+          pendingCloudWrites = Math.max(0, pendingCloudWrites - 1);
+          updateSyncBadge();
+        }
+      });
+      syncQueue = task.catch(() => {});
+      return task;
     }
 
     function pushToCloudDebounced() {
@@ -1599,60 +1700,43 @@
       syncTimer = setTimeout(() => {
         syncTimer = null;
         pushToCloud(false);
-      }, 500);
+      }, 400);
     }
 
-    async function pushToCloud(showMessage = true) {
-      if (!state.gasUrl) return false;
+    async function pushToCloud(showMessage = true, opObj = null) {
       clearTimeout(syncTimer);
       syncTimer = null;
-      syncState = "syncing";
-      updateSyncBadge();
-      try {
-        const res = await fetch(state.gasUrl, {
-          method: "POST",
-          headers: { "Content-Type": "text/plain;charset=utf-8" },
-          body: buildSyncPayload()
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json().catch(() => ({ ok: true }));
-        if (data && data.ok === false) throw new Error("Apps Script returned ok=false");
-        dirtyMonths.clear();
-        hasUnsavedChanges = false;
-        const now = new Date();
-        lastSyncTime = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}:${String(now.getSeconds()).padStart(2, "0")}`;
-        syncState = "online";
-        updateSyncBadge();
-        if (showMessage) showToast(`✅ 已儲存並同步至試算表（${lastSyncTime}）`);
-        return true;
-      } catch (e) {
-        console.error(e);
-        syncState = "error";
-        updateSyncBadge();
-        if (showMessage) showToast("⚠️ 試算表同步失敗，請檢查網路後重試");
-        return false;
-      }
+      return enqueueCloudOp(opObj || { op: "save" }, showMessage);
     }
 
     async function pullFromCloud(showMessage = true) {
       if (!state.gasUrl) return;
+      // 有未送出編輯或正在寫入時跳過背景拉取，避免蓋掉正在打的字
+      if (!showMessage && (pendingCloudWrites > 0 || hasUnsavedChanges || syncTimer)) return;
+      if (!showMessage && currentView === "manage" && manageUnlocked) return;
+
       syncState = "syncing";
       updateSyncBadge();
       try {
-        const res = await fetch(`${state.gasUrl}?action=load&_t=${Date.now()}`);
+        const activeYm = currentView === "matrix"
+          ? (document.getElementById("matrixMonth")?.value || activeDate.slice(0, 7))
+          : activeDate.slice(0, 7);
+        const res = await fetch(`${state.gasUrl}?action=load&month=${encodeURIComponent(activeYm)}&_t=${Date.now()}`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
+        if (data && data.ok === false) throw new Error(data.error || "load failed");
         if (Array.isArray(data.items) && data.items.length) state.items = data.items;
         if (data.records && typeof data.records === "object") state.records = data.records;
         saveState(false);
+        lastSyncTime = nowHms();
         syncState = "online";
         render();
-        if (showMessage) showToast("已從 Google Sheets 同步最新資料");
+        if (showMessage) showToast(`✅ 已從試算表同步最新資料（${lastSyncTime}）`);
       } catch (e) {
         console.error(e);
         syncState = "error";
         updateSyncBadge();
-        if (showMessage) showToast("拉取雲端資料失敗，請檢查網址");
+        if (showMessage) showToast("⚠️ 拉取試算表資料失敗，請檢查網路");
       }
     }
 
@@ -1681,10 +1765,27 @@
       document.getElementById("manageContentCard").classList.toggle("hidden", !manageUnlocked);
     }
 
+    function syncMatrixEditUi() {
+      const titleEl = document.getElementById("matrixTitleText");
+      const btnEl = document.getElementById("toggleMatrixEditBtn");
+      if (titleEl) titleEl.textContent = matrixEditUnlocked ? "月度清潔總表（編輯模式・即時連動）" : "月度清潔總表（唯讀）";
+      if (btnEl) btnEl.textContent = matrixEditUnlocked ? "🔒 結束編輯" : "🔓 編輯模式";
+    }
+
     document.querySelectorAll(".nav-tab").forEach(btn => {
       btn.addEventListener("click", () => {
         const nextView = btn.dataset.view;
+        if (currentView === "manage" && manageUnlocked && hasUnsavedChanges) {
+          collectManageEdits();
+          markItemMonthsDirty();
+          saveState(false);
+          pushToCloud(false, { op: "items" });
+        }
         if (nextView !== "manage") manageUnlocked = false;
+        if (nextView !== "matrix") {
+          matrixEditUnlocked = false;
+          syncMatrixEditUi();
+        }
         currentView = nextView;
         document.querySelectorAll(".nav-tab").forEach(b => b.classList.toggle("active", b === btn));
         document.getElementById("view-today").classList.toggle("hidden", currentView !== "today");
@@ -1699,6 +1800,9 @@
           }
         }
         render();
+        if (currentView !== "manage" && state.gasUrl && pendingCloudWrites === 0 && !hasUnsavedChanges) {
+          pullFromCloud(false);
+        }
       });
     });
 
@@ -1865,19 +1969,69 @@
       state.records[date][itemId] = { ...existing, note };
       if (!state.records[date][itemId].done && !note) delete state.records[date][itemId];
       dirtyMonths.add(date.slice(0, 7));
-      saveState();
+      saveState(false);
       document.getElementById("noteModal").classList.remove("open");
       render();
-      showToast("已儲存備註");
+      enqueueCloudOp({
+        op: "note",
+        date: date,
+        itemId: itemId,
+        rec: state.records[date]?.[itemId] || null
+      }, true);
     });
     document.getElementById("clearNoteBtn").addEventListener("click", () => {
       document.getElementById("noteText").value = "";
       document.getElementById("saveNoteBtn").click();
     });
 
-    // 月總表事件（唯讀，僅支援切換月份與匯出月報）
-    document.getElementById("matrixMonth").addEventListener("change", renderMatrixView);
+    // 月總表事件（預設唯讀，管理密碼解鎖後可直接點選補勾並即時連動試算表）
+    document.getElementById("matrixMonth").addEventListener("change", () => {
+      renderMatrixView();
+      pullFromCloud(false);
+    });
     document.getElementById("exportCsvBtn").addEventListener("click", exportMonthlyCsv);
+    document.getElementById("toggleMatrixEditBtn").addEventListener("click", () => {
+      if (matrixEditUnlocked) {
+        matrixEditUnlocked = false;
+        syncMatrixEditUi();
+        renderMatrixView();
+        showToast("已鎖定月總表為唯讀模式");
+        return;
+      }
+      document.getElementById("matrixPinInput").value = "";
+      document.getElementById("matrixPinError").style.display = "none";
+      document.getElementById("matrixPinModal").classList.add("open");
+      setTimeout(() => document.getElementById("matrixPinInput").focus(), 50);
+    });
+    document.getElementById("closeMatrixPinModal").addEventListener("click", () => {
+      document.getElementById("matrixPinModal").classList.remove("open");
+    });
+    document.getElementById("matrixPinModal").addEventListener("click", e => {
+      if (e.target.id === "matrixPinModal") {
+        document.getElementById("matrixPinModal").classList.remove("open");
+      }
+    });
+    document.getElementById("matrixPinForm").addEventListener("submit", e => {
+      e.preventDefault();
+      const input = document.getElementById("matrixPinInput");
+      if (input.value.trim() === STAFF_ADMIN_PIN) {
+        matrixEditUnlocked = true;
+        document.getElementById("matrixPinModal").classList.remove("open");
+        syncMatrixEditUi();
+        renderMatrixView();
+        showToast("已開啟月總表編輯模式，點擊日期格子即時連動試算表");
+      } else {
+        document.getElementById("matrixPinError").style.display = "block";
+        input.value = "";
+        input.focus();
+      }
+    });
+    document.getElementById("matrixTable").addEventListener("click", e => {
+      if (!matrixEditUnlocked) return;
+      const cell = e.target.closest("[data-matrix-date]");
+      if (!cell) return;
+      toggleItem(cell.dataset.matrixDate, cell.dataset.matrixItem);
+    });
 
     // 收集「項目管理」畫面上的所有編輯內容
     function collectManageEdits() {
@@ -1891,12 +2045,12 @@
       });
     }
 
-    // 項目管理事件（編輯即存本機並支援一鍵立即同步試算表）
+    // 項目管理事件（編輯後直接連動 Google 試算表所有月份總表）
     document.getElementById("saveManageBtn").addEventListener("click", async () => {
       collectManageEdits();
       markItemMonthsDirty();
       saveState(false);
-      await pushToCloud(true);
+      await pushToCloud(true, { op: "items" });
       render();
     });
 
@@ -1912,7 +2066,7 @@
       markItemMonthsDirty();
       saveState(false);
       renderManageView();
-      await pushToCloud(true);
+      await pushToCloud(true, { op: "items" });
     });
 
     document.getElementById("manageList").addEventListener("input", () => {
@@ -1920,14 +2074,14 @@
       updateSyncBadge();
     });
 
-    document.getElementById("manageList").addEventListener("change", () => {
+    document.getElementById("manageList").addEventListener("change", async () => {
       collectManageEdits();
       markItemMonthsDirty();
-      saveState();
-      showToast("已暫存變更，正在同步試算表...");
+      saveState(false);
+      await pushToCloud(true, { op: "items" });
     });
 
-    document.getElementById("manageList").addEventListener("click", e => {
+    document.getElementById("manageList").addEventListener("click", async e => {
       const row = e.target.closest(".manage-row");
       if (!row) return;
       collectManageEdits();
@@ -1936,21 +2090,23 @@
       if (e.target.classList.contains("manage-up") && idx > 0) {
         [state.items[idx - 1], state.items[idx]] = [state.items[idx], state.items[idx - 1]];
         markItemMonthsDirty();
-        saveState();
+        saveState(false);
         renderManageView();
+        await pushToCloud(true, { op: "items" });
       } else if (e.target.classList.contains("manage-down") && idx < state.items.length - 1) {
         [state.items[idx + 1], state.items[idx]] = [state.items[idx], state.items[idx + 1]];
         markItemMonthsDirty();
-        saveState();
+        saveState(false);
         renderManageView();
+        await pushToCloud(true, { op: "items" });
       } else if (e.target.classList.contains("manage-del")) {
         const name = state.items[idx].name;
         if (confirm(`確定要刪除「${name}」嗎？`)) {
           state.items.splice(idx, 1);
           markItemMonthsDirty();
-          saveState();
+          saveState(false);
           renderManageView();
-          showToast(`已刪除「${name}」，正在同步試算表...`);
+          await pushToCloud(true, { op: "items" });
         }
       }
     });
@@ -1961,20 +2117,24 @@
         markItemMonthsDirty();
         saveState(false);
         renderManageView();
-        await pushToCloud(true);
+        await pushToCloud(true, { op: "items" });
       }
     });
 
-    // 底部「儲存並同步」按鈕
+    // 底部「儲存並同步／立即同步」按鈕（有未存變更就推送，否則直接從試算表拉取最新資料）
     document.getElementById("syncNowBtn").addEventListener("click", async () => {
       if (currentView === "manage" && manageUnlocked) {
         collectManageEdits();
         markItemMonthsDirty();
-      } else {
+        saveState(false);
+        await pushToCloud(true, { op: "items" });
+      } else if (hasUnsavedChanges) {
         dirtyMonths.add(activeDate.slice(0, 7));
+        saveState(false);
+        await pushToCloud(true, { op: "save" });
+      } else {
+        await pullFromCloud(true);
       }
-      saveState(false);
-      await pushToCloud(true);
     });
 
     // 關閉分頁前補送未同步變更（避免剛點完馬上關掉漏存）
@@ -2005,10 +2165,16 @@
       pullFromCloud(false);
     }
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible" && state.gasUrl && !syncTimer && syncState !== "syncing") {
+      if (document.visibilityState === "visible" && state.gasUrl && pendingCloudWrites === 0 && !hasUnsavedChanges && !syncTimer) {
         pullFromCloud(false);
       }
     });
+    // 每 15 秒自動背景雙向同步，讓多支手機與 Google 試算表保持即時一致
+    setInterval(() => {
+      if (document.visibilityState === "visible" && state.gasUrl && pendingCloudWrites === 0 && !hasUnsavedChanges && !syncTimer) {
+        pullFromCloud(false);
+      }
+    }, 15000);
   </script>
 </body>
 </html>
